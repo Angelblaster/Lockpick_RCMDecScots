@@ -602,6 +602,101 @@ int save_mariko_partial_keys(u32 start, u32 count, bool append) {
     return 0;
 }
 
+#define TITLEKEY_MAX_ENTRIES (sizeof(((titlekey_buffer_t *)0)->rights_ids) / sizeof(((titlekey_buffer_t *)0)->rights_ids[0]))
+
+static int _hex_nibble(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static bool _parse_hex16(const char *s, u8 *out) {
+    for (u32 i = 0; i < 0x10; i++) {
+        int hi = _hex_nibble(s[i * 2]);
+        if (hi < 0) return false;
+        int lo = _hex_nibble(s[i * 2 + 1]);
+        if (lo < 0) return false;
+        out[i] = (u8)((hi << 4) | lo);
+    }
+    return true;
+}
+
+// Keep titlekeys from an existing title.keys that this dump did not find,
+// so SysMMC and EmuMMC dumps accumulate into one file instead of overwriting
+// each other. Returns the number of entries carried over.
+static u32 _merge_existing_titlekeys(titlekey_buffer_t *titlekey_buffer, const char *path) {
+    FILINFO fno;
+    if (f_stat(path, &fno) || !fno.fsize)
+        return 0;
+
+    FIL fp;
+    if (f_open(&fp, path, FA_READ | FA_OPEN_EXISTING))
+        return 0;
+
+    u32 size = (u32)fno.fsize;
+    char *buf = (char *)malloc(size + 1);
+    UINT br = 0;
+    if (!buf || f_read(&fp, buf, size, &br) || br != size) {
+        f_close(&fp);
+        free(buf);
+        return 0;
+    }
+    f_close(&fp);
+    buf[size] = 0;
+
+    u32 added = 0, lines = 0;
+    char *p = buf;
+    while (*p) {
+        char *line = p;
+        char *nl = strchr(p, '\n');
+        if (nl) {
+            *nl = 0;
+            p = nl + 1;
+        } else {
+            p += strlen(p);
+        }
+
+        if ((++lines & 0x3F) == 0)
+            minerva_periodic_training();
+
+        while (*line == ' ' || *line == '\t')
+            line++;
+        if (strlen(line) < 0x40)
+            continue;
+
+        u8 rights_id[0x10], titlekey[0x10];
+        if (!_parse_hex16(line, rights_id))
+            continue;
+        char *q = line + 0x20;
+        while (*q == ' ' || *q == '\t' || *q == '=')
+            q++;
+        if (strlen(q) < 0x20 || !_parse_hex16(q, titlekey))
+            continue;
+
+        bool found = false;
+        for (u32 i = 0; i < _titlekey_count; i++) {
+            if (!memcmp(titlekey_buffer->rights_ids[i], rights_id, 0x10)) {
+                found = true;
+                break;
+            }
+        }
+        if (found)
+            continue;
+
+        if (_titlekey_count >= TITLEKEY_MAX_ENTRIES)
+            break;
+
+        memcpy(titlekey_buffer->rights_ids[_titlekey_count], rights_id, 0x10);
+        memcpy(titlekey_buffer->titlekeys[_titlekey_count], titlekey, 0x10);
+        _titlekey_count++;
+        added++;
+    }
+
+    free(buf);
+    return added;
+}
+
 static void _save_keys_to_sd(key_storage_t *keys, titlekey_buffer_t *titlekey_buffer, bool is_dev,
                               const new_gen_keys_t *new_keys, int new_gen_mkr) {
     if (!sd_mount()) {
@@ -758,11 +853,21 @@ static void _save_keys_to_sd(key_storage_t *keys, titlekey_buffer_t *titlekey_bu
         EPRINTF("Unable to save keys to SD.");
     }
 
-    if (_titlekey_count == 0 || !titlekey_buffer) {
-        free(text_buffer);
+    free(text_buffer);
+
+    if (_titlekey_count == 0 || !titlekey_buffer)
+        return;
+
+    keyfile_path = "sd:/switch/title.keys";
+    u32 dumped_count = _titlekey_count;
+    u32 kept_count = _merge_existing_titlekeys(titlekey_buffer, keyfile_path);
+
+    text_buffer_size = _titlekey_count * sizeof(titlekey_text_buffer_t) + 1;
+    text_buffer = (char *)calloc(1, text_buffer_size);
+    if (!text_buffer) {
+        EPRINTF("Unable to save titlekeys to SD.");
         return;
     }
-    memset(text_buffer, 0, text_buffer_size);
 
     titlekey_text_buffer_t *titlekey_text = (titlekey_text_buffer_t *)text_buffer;
 
@@ -775,8 +880,9 @@ static void _save_keys_to_sd(key_storage_t *keys, titlekey_buffer_t *titlekey_bu
         s_printf(titlekey_text[i].newline, "\n");
     }
 
-    keyfile_path = "sd:/switch/title.keys";
     if (!sd_save_to_file(text_buffer, strlen(text_buffer), keyfile_path) && !f_stat(keyfile_path, &fno)) {
+        if (kept_count)
+            gfx_printf("%kMerged %d new + %d kept = %d titlekeys.\n", colors[(color_idx++) % 6], dumped_count, kept_count, _titlekey_count);
         gfx_printf("%kWrote %d bytes to %s\n", colors[(color_idx++) % 6], (u32)fno.fsize, keyfile_path);
     } else {
         EPRINTF("Unable to save titlekeys to SD.");
